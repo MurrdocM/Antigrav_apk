@@ -10,6 +10,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -26,7 +28,20 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
+      - name: Decode release keystore
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$SIGNING_KEYSTORE_BASE64" ]; then
+            printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release-keystore.p12"
+            echo "SIGNING_KEYSTORE_PATH=$RUNNER_TEMP/release-keystore.p12" >> "$GITHUB_ENV"
+          fi
+
       - name: Build Debug and Release APKs
+        env:
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: gradle assembleDebug assembleRelease --no-daemon --stacktrace
 
       - name: Upload Debug APK
@@ -35,8 +50,27 @@ jobs:
           name: Antigravity-Remote-Debug
           path: app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Upload Release APK (Signed with debug key)
+      - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
           name: Antigravity-Remote-Release
           path: app/build/outputs/apk/release/app-release.apk
+
+      - name: Publish APK to GitHub Releases
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n1)
+          TAG="v${VERSION}"
+          ASSET="$RUNNER_TEMP/Antigravity-Remote-${TAG}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$ASSET"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" --clobber
+          else
+            gh release create "$TAG" "$ASSET" --title "Antigravity Remote ${TAG}" --generate-notes --latest
+          fi
+
+      - name: Clean up release keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release-keystore.p12"
